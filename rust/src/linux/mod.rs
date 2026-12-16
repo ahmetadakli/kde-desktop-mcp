@@ -514,6 +514,30 @@ async fn put_back(text: Vec<u8>, secret: bool) -> String {
     }
 }
 
+/// Puts back the text the clipboard held before a paste when the paste is
+/// dropped before it did (its call cancelled between the offer and the
+/// read): else the clipboard keeps the typed text. `restore` makes text the
+/// clipboard without awaiting (`clipboard::own_now`).
+struct PutBack {
+    saved: Option<(Vec<u8>, bool)>,
+    restore: fn(&[u8], bool) -> bool,
+}
+
+impl PutBack {
+    /// What is left to put back; the guard then does nothing.
+    fn take(&mut self) -> Option<(Vec<u8>, bool)> {
+        self.saved.take()
+    }
+}
+
+impl Drop for PutBack {
+    fn drop(&mut self) {
+        if let Some((bytes, secret)) = self.saved.take() {
+            (self.restore)(&bytes, secret);
+        }
+    }
+}
+
 /// Paste instead of typing key by key: works with any layout and Unicode.
 /// In-process when the compositor offers data-control, else through wl-copy.
 async fn set_clipboard(text: &str) -> R<()> {
@@ -994,12 +1018,27 @@ impl LinuxBackend {
 
     /// Paste `text` with ctrl+v through the clipboard, then put back the
     /// text the clipboard held, once the app in front has read the paste
-    /// (restoring earlier would let it paste the old text). Images, files
+    /// (restoring earlier would let it paste the old text), or at once
+    /// when the call is cancelled half-way (`PutBack`). Images, files
     /// and other non-text contents are not put back; the note says so.
     async fn paste(&self, text: &str) -> R<String> {
-        let saved = clipboard::save().await;
+        // The text to put back moves into the guard, which puts it back if
+        // the call is cancelled half-way.
+        let mut back = PutBack {
+            saved: None,
+            restore: clipboard::own_now,
+        };
+        let saved = match clipboard::save().await {
+            clipboard::Saved::Text { bytes, secret } => {
+                back.saved = Some((bytes, secret));
+                None
+            }
+            other => Some(other),
+        };
         let Ok(mut source) = clipboard::PasteSource::start(text).await else {
-            // No data-control: wl-copy, and no way to see the paste read.
+            // No data-control: wl-copy, and no way to see the paste read
+            // or put the clipboard back.
+            back.take();
             set_clipboard(text).await?;
             self.input.press_combo("ctrl+v").await?;
             return Ok("; the clipboard now holds the typed text".into());
@@ -1007,21 +1046,22 @@ impl LinuxBackend {
         let since = std::time::Instant::now();
         if let Err(e) = self.input.press_combo("ctrl+v").await {
             // Nothing was pasted: safe to put the clipboard back now.
-            if let clipboard::Saved::Text { bytes, secret } = saved {
+            if let Some((bytes, secret)) = back.take() {
                 put_back(bytes, secret).await;
             }
             return Err(e);
         }
         let read = source.wait_read(since, PASTE_READ_WAIT).await;
-        Ok(match saved {
-            clipboard::Saved::Empty => String::new(),
-            clipboard::Saved::Nothing(why) => {
+        Ok(match (saved, back.take()) {
+            (Some(clipboard::Saved::Nothing(why)), _) => {
                 format!("; the clipboard now holds the typed text (not put back: {why})")
             }
-            clipboard::Saved::Text { .. } if !read => "; the paste was not read within 1 s, so \
-                 the clipboard was not put back"
+            (_, Some(_)) if !read => "; the paste was not read within 1 s, so the clipboard \
+                 was not put back"
                 .into(),
-            clipboard::Saved::Text { bytes, secret } => put_back(bytes, secret).await,
+            (_, Some((bytes, secret))) => put_back(bytes, secret).await,
+            // Empty before.
+            (_, None) => String::new(),
         })
     }
 
@@ -2934,6 +2974,51 @@ fn is_client(me: &crate::selfguard::SelfClient, pid: u32) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    thread_local! {
+        static PUT_BACK: std::cell::RefCell<Vec<(Vec<u8>, bool)>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+
+    fn record(bytes: &[u8], secret: bool) -> bool {
+        PUT_BACK.with(|p| p.borrow_mut().push((bytes.to_vec(), secret)));
+        true
+    }
+
+    #[test]
+    fn a_paste_dropped_half_way_puts_the_clipboard_back() {
+        let saved = Some((b"copied".to_vec(), true));
+        // The call is cancelled while the paste waits: dropped with the
+        // text still in it.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let paste = async {
+                let _back = PutBack {
+                    saved: saved.clone(),
+                    restore: record,
+                };
+                std::future::pending::<()>().await;
+            };
+            let cut = tokio::time::timeout(Duration::from_millis(1), paste).await;
+            assert!(cut.is_err());
+        });
+        assert_eq!(
+            PUT_BACK.with(|p| p.take()),
+            vec![(b"copied".to_vec(), true)]
+        );
+        // Taken (put back by the paste, or left on purpose): nothing more.
+        let mut back = PutBack {
+            saved,
+            restore: record,
+        };
+        assert_eq!(back.take(), Some((b"copied".to_vec(), true)));
+        drop(back);
+        assert!(PUT_BACK.with(|p| p.take()).is_empty());
+    }
 
     #[test]
     fn a_hit_needs_a_box_that_holds_the_point_and_no_popup_over_it() {
