@@ -1731,6 +1731,10 @@ impl Backend for LinuxBackend {
         self.a11y.identity(id).await
     }
 
+    async fn identity_checked(&self, id: &Obj) -> (String, Option<String>) {
+        self.a11y.identity_checked(id).await
+    }
+
     async fn prefetch(
         &self,
         cache: &mut Cache<Obj>,

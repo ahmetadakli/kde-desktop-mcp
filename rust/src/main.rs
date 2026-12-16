@@ -2846,7 +2846,9 @@ impl<B: Backend> Server<B> {
         if !self.is_allowed(&r.app) {
             return Err(self.not_allowed(&r.app));
         }
-        let (role, name) = self.b.identity(&r.id).await;
+        // A name that could not be read is no change of name.
+        let (role, name) = self.b.identity_checked(&r.id).await;
+        let name = name.unwrap_or_else(|| r.name.clone());
         if role != r.role || (r.check_name && name != r.name) {
             let now = if role.is_empty() {
                 "now gone or not answering".to_string()
@@ -9713,6 +9715,8 @@ mod tests {
     /// them on.
     #[derive(Default)]
     struct FakeReads {
+        /// Names cannot be read (`identity_checked`): the app is busy.
+        unreadable_name: std::cell::Cell<bool>,
         /// Change events are listened to and the app sends them.
         live: std::cell::Cell<bool>,
         /// The app was heard sending change events (`heard_changes`).
@@ -9897,6 +9901,10 @@ mod tests {
             s.identities.set(s.identities.get() + 1);
             let info = self.info(id, 0).await;
             (info.role, info.name)
+        }
+        async fn identity_checked(&self, id: &u32) -> (String, Option<String>) {
+            let (role, name) = self.identity(id).await;
+            (role, (!self.reads.unreadable_name.get()).then_some(name))
         }
         fn change_mark(&self) -> u64 {
             self.shown.seq.get()
@@ -14543,6 +14551,30 @@ mod tests {
                 "{text}"
             );
             assert!(!text.contains("\"Open\""), "{text}");
+        });
+    }
+
+    #[test]
+    fn a_name_that_could_not_be_read_does_not_make_an_id_stale() {
+        local(async {
+            let mut s = session("stale-unread");
+            let id = focus_id(&mut s, 2).await;
+            // The app is busy: its name read times out, which used to read
+            // as "" and so as renamed.
+            s.reads.unreadable_name.set(true);
+            let r = call_tool(&mut s, 3, "act", json!({"id": id})).await;
+            assert_ne!(r["result"]["isError"], true, "{r}");
+            assert!(reply_text(&r).starts_with("Press -> ok"), "{r}");
+            // The role still tells another element.
+            s.focus.borrow_mut().role = "check box".into();
+            let r = call_tool(&mut s, 4, "act", json!({"id": id})).await;
+            assert!(reply_text(&r).contains(": stale id"), "{r}");
+            // Read again, a name read as empty is a change.
+            s.focus.borrow_mut().role = "push button".into();
+            s.reads.unreadable_name.set(false);
+            s.focus.borrow_mut().name = String::new();
+            let r = call_tool(&mut s, 5, "act", json!({"id": id})).await;
+            assert!(reply_text(&r).contains(": stale id"), "{r}");
         });
     }
 

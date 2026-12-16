@@ -690,6 +690,13 @@ pub trait Backend {
         let info = self.info(id, 0).await;
         (info.role, info.name)
     }
+    /// `identity`, with the name None when it could not be read (the app
+    /// did not answer in time), as opposed to an empty one: an id is not
+    /// called stale for a read that failed.
+    async fn identity_checked(&self, id: &Self::Id) -> (String, Option<String>) {
+        let (role, name) = self.identity(id).await;
+        (role, Some(name))
+    }
     /// Fetch `roots` and their descendants into `cache`, as fast as the
     /// platform allows. Children of hidden nodes may be skipped when
     /// `only_showing`; stop after roughly `limit` new nodes.
