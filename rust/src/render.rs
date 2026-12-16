@@ -1033,6 +1033,10 @@ pub const TITLE_ROLES: [&str; 6] = [
 enum Hit {
     /// The name equals the query (`fold`ed).
     Exact,
+    /// The text, not the name, equals the query: below a name that does
+    /// (a page's button named "close Kapat" showing "Kapat" against a
+    /// button named "Kapat").
+    TextExact,
     /// Name or text contains the query; with `role` given, the role too.
     Partial,
     /// Without accents, name or text contain every word of the query, in
@@ -1387,7 +1391,7 @@ fn matches<Id>(info: &Info<Id>, q: &Query, role: &str) -> Option<Hit> {
     // button named "Ara" is still the one meant.
     let text = fold(&text_preview(info, FIND_TEXT_LIMIT));
     if !q.text.is_empty() && text == q.text && !editable(info) {
-        return Some(Hit::Exact);
+        return Some(Hit::TextExact);
     }
     let mut hay = name;
     hay.push(' ');
@@ -1427,18 +1431,27 @@ fn is_title<Id>(info: &Info<Id>, role: &str) -> bool {
     role.is_empty() && TITLE_ROLES.contains(&info.role.as_str())
 }
 
-/// Rank of a match, lower first: exact and partial matches of other
-/// elements, then of titles, then loose ones (other elements first).
+/// Rank of a match, lower first: exact (by name, then by text) and
+/// partial matches of other elements, then of titles, then loose ones
+/// (other elements first).
 fn rank(hit: Hit, title: bool) -> u8 {
     match (hit, title) {
         (Hit::Exact, false) => 0,
-        (Hit::Partial, false) => 1,
-        (Hit::Exact, true) => 2,
-        (Hit::Partial, true) => 3,
-        (Hit::Loose, false) => 4,
-        (Hit::Loose, true) => 5,
+        (Hit::TextExact, false) => 1,
+        (Hit::Partial, false) => 2,
+        (Hit::Exact, true) => 3,
+        (Hit::TextExact, true) => 4,
+        (Hit::Partial, true) => 5,
+        (Hit::Loose, false) => LOOSE_RANK,
+        (Hit::Loose, true) => LOOSE_RANK + 1,
     }
 }
+
+/// The rank of a loose match (`rank`): those count only without others.
+const LOOSE_RANK: u8 = 6;
+
+/// Number of ranks `rank` gives.
+const RANKS: usize = LOOSE_RANK as usize + 2;
 
 /// Python `find`: depth-first, hidden subtrees skipped, case-insensitive
 /// substring match over name and text (and role, when `role` is given).
@@ -1465,9 +1478,9 @@ pub fn find<Id: Clone + Eq + Hash>(
         seen += 1;
         let tier_of = |info: &Info<Id>| {
             matches(info, &q, role).map(|hit| match rank(hit, is_title(info, role)) {
-                0 | 1 => 0,
-                2 | 3 => 1,
-                r => r as usize - 2,
+                0..=2 => 0,
+                3..=5 => 1,
+                r => (r - LOOSE_RANK) as usize + 2,
             })
         };
         let (kids, parent_tier): (&[Id], _) = match node {
@@ -1642,7 +1655,7 @@ pub fn locate_all<Id: Clone + Eq + Hash>(
 ) -> Result<Option<Matches<Id>>, Vec<Id>> {
     let q = Query::new(query);
     // Matches per rank, with the index of their root and where they sit.
-    let mut best: [Vec<Hit3<'_, Id>>; 6] = Default::default();
+    let mut best: [Vec<Hit3<'_, Id>>; RANKS] = Default::default();
     let mut missing = Vec::new();
     let mut stack: Vec<Hit3<'_, Id>> = Vec::new();
     // Per root: it shows a tab strip outside its pages (a browser).
@@ -1785,8 +1798,8 @@ pub fn find_offscreen<Id: Clone + Eq + Hash>(
         stack.extend(info.children.iter().rev());
     }
     // Loose matches only when there is nothing better.
-    let best = hits.iter().map(|h| h.0.min(4)).min();
-    hits.retain(|h| Some(h.0.min(4)) == best);
+    let best = hits.iter().map(|h| h.0.min(LOOSE_RANK)).min();
+    hits.retain(|h| Some(h.0.min(LOOSE_RANK)) == best);
     hits.sort_by_key(|h| (h.0, h.1));
     hits.into_iter()
         .take(max_results)
@@ -3540,6 +3553,34 @@ mod tests {
         );
         // Partial matches tie when nothing matches exactly.
         assert_eq!(picked(&cache, &["/w"], "kayde", "", "").len(), 3);
+    }
+
+    #[test]
+    fn a_name_equal_to_the_query_beats_a_text_equal_to_it() {
+        let mut cache = sample();
+        // A page's icon button named "close Kapat" showing "Kapat", and a
+        // button named "Kapat": no tie.
+        let mut icon = node("push button", "close Kapat", true, &[], &[]);
+        icon.text = Some("Kapat".into());
+        cache.insert("/icon", icon);
+        cache.insert("/b3", node("push button", "Kapat", true, &[], &[]));
+        cache.get_mut("/p").unwrap().children = vec!["/icon", "/b3"];
+        assert_eq!(
+            picked(&cache, &["/w"], "kapat", "", ""),
+            vec![("/b3", "/w")]
+        );
+        // The text still beats a name that only contains the query.
+        cache.get_mut("/b3").unwrap().name = "Kapat ve çık".into();
+        assert_eq!(
+            picked(&cache, &["/w"], "kapat", "", ""),
+            vec![("/icon", "/w")]
+        );
+        // Two texts equal to the query still tie.
+        cache.get_mut("/b3").unwrap().name = "x Kapat".into();
+        cache.get_mut("/b3").unwrap().text = Some("Kapat".into());
+        assert_eq!(picked(&cache, &["/w"], "kapat", "", "").len(), 2);
+        // find lists both kinds with the other exact and partial matches.
+        assert_eq!(find(&cache, &["/w"], "kapat", "", 10).unwrap().len(), 2);
     }
 
     /// A browser window as Firefox shows it: tool bars with the tab strip
