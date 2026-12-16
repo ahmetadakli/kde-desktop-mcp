@@ -18021,6 +18021,43 @@ mod tests {
     }
 
     #[test]
+    fn firefoxs_own_close_button_is_not_picked_over_the_pages() {
+        local(async {
+            let mut s = session("own-close");
+            // Firefox's title bar buttons beside its tabs, and the page's
+            // icon button "close Kapat": only partly the query.
+            fake_frame(&s, true, &[50, 51]);
+            {
+                let mut n = s.nodes.borrow_mut();
+                n.insert(50, fake_node("tool bar", "", &[54, 55, 56, 57]));
+                n.insert(54, fake_node("page tab list", "", &[]));
+                n.insert(55, fake_node("push button", "Simge durumuna küçült", &[]));
+                n.insert(56, fake_node("push button", "Ekranı kapla", &[]));
+                n.insert(57, fake_node("push button", "Kapat", &[]));
+                n.insert(51, fake_node("document web", "Sohbet", &[53]));
+                n.insert(53, fake_node("push button", "close Kapat", &[]));
+            }
+            let q = json!({"app": "fake", "query": "Kapat"});
+            let r = call_tool(&mut s, 2, "act", q).await;
+            assert_ne!(r["result"]["isError"], true, "{r}");
+            assert!(
+                reply_text(&r).starts_with(
+                    "[1] push button \"close Kapat\" (picked over 1 browser-chrome match):"
+                ),
+                "{r}"
+            );
+            assert_eq!(s.keys.borrow().last().unwrap(), "action 0 on 53");
+            // find lists the page's first.
+            let q = json!({"app": "fake", "query": "Kapat"});
+            let r = call_tool(&mut s, 3, "find", q).await;
+            let text = reply_text(&r);
+            let page = text.find("close Kapat").unwrap_or_else(|| panic!("{text}"));
+            let own = text.find("\"Kapat\"").unwrap_or_else(|| panic!("{text}"));
+            assert!(page < own, "{text}");
+        });
+    }
+
+    #[test]
     fn a_click_in_a_background_window_names_the_window_to_pass() {
         local(async {
             let mut s = session("background");
