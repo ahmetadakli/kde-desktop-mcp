@@ -566,14 +566,22 @@ impl Held {
 /// Modifiers click, mouse and scroll take.
 const MODIFIERS: [&str; 4] = ["ctrl", "shift", "alt", "meta"];
 
-/// One name per key, so "control" held and "ctrl" asked are the same key.
+/// One name per key, so "control" held and "ctrl" asked are the same key:
+/// lower case, without '_' and '-' in a longer name ("Page_Up").
 fn canon_key(name: &str) -> String {
     let n = name.trim().to_lowercase();
+    let n = match n.chars().count() > 1 {
+        true => n.replace(['_', '-'], ""),
+        false => n,
+    };
     match n.as_str() {
         "control" => "ctrl".into(),
         "super" | "win" => "meta".into(),
         "return" => "enter".into(),
         "escape" => "esc".into(),
+        "pgup" | "prior" => "pageup".into(),
+        "pgdn" | "pgdown" | "pagedn" | "next" => "pagedown".into(),
+        "contextmenu" | "apps" => "menu".into(),
         _ => n,
     }
 }
@@ -12706,6 +12714,22 @@ mod tests {
         );
         assert!(modifiers_arg(&json!({"modifiers": [1]})).is_err());
         assert!(modifiers_arg(&json!({"modifiers": ["enter"]})).is_err());
+    }
+
+    #[test]
+    fn key_names_are_one_name_per_key() {
+        assert_eq!(chord_keys("ctrl+Page_Down"), vec!["ctrl", "pagedown"]);
+        for name in ["page_up", "Page-Up", "PgUp", "prior", "pageup"] {
+            assert_eq!(canon_key(name), "pageup", "{name}");
+        }
+        for name in ["page_down", "pgdn", "pgdown", "next"] {
+            assert_eq!(canon_key(name), "pagedown", "{name}");
+        }
+        assert_eq!(canon_key("-"), "-");
+        // The context-menu key opens a menu, by any of its names.
+        for combo in ["menu", "Menu", "apps", "context_menu"] {
+            assert!(opens_surface("key", &json!({"combo": combo})), "{combo}");
+        }
     }
 
     #[test]

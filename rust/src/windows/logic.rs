@@ -43,8 +43,12 @@ const VK: &[(&str, u16)] = &[
     ("end", 0x23),
     ("pageup", 0x21),
     ("pgup", 0x21),
+    ("prior", 0x21),
     ("pagedown", 0x22),
     ("pgdn", 0x22),
+    ("pgdown", 0x22),
+    ("pagedn", 0x22),
+    ("next", 0x22),
     ("left", 0x25),
     ("up", 0x26),
     ("right", 0x27),
@@ -53,6 +57,8 @@ const VK: &[(&str, u16)] = &[
     ("printscreen", 0x2C),
     ("sysrq", 0x2C),
     ("menu", 0x5D),
+    ("contextmenu", 0x5D),
+    ("apps", 0x5D),
     ("compose", 0x5D),
 ];
 /// Keys that need KEYEVENTF_EXTENDEDKEY (navigation block, Win, Menu,
@@ -62,8 +68,13 @@ const EXTENDED: &[u16] = &[
 ];
 
 /// Python `_vk`: alias table, single ASCII letter or digit, or F1-F24.
+/// Case, '_' and '-' aside ("Page_Up", "page-up" and "pageup" alike).
 pub fn vk(name: &str) -> R<u16> {
-    let n = name.to_lowercase();
+    let n = name.trim().to_lowercase();
+    let n = match n.chars().count() > 1 {
+        true => n.replace(['_', '-'], ""),
+        false => n,
+    };
     if let Some((_, code)) = VK.iter().find(|(k, _)| *k == n) {
         return Ok(*code);
     }
@@ -1172,6 +1183,17 @@ mod tests {
         assert_eq!(parse_combo("f0").unwrap_err(), "unknown key 'f0'");
         assert_eq!(parse_combo("ctrl+ö").unwrap_err(), "unknown key 'ö'");
         assert!(parse_combo("ctrl+nosuchkey").is_err());
+        for name in ["pageup", "page_up", "Page-Up", "pgup", "prior"] {
+            assert_eq!(vk(name), Ok(0x21), "{name}");
+        }
+        for name in ["pagedown", "Page_Down", "pgdn", "pgdown", "next"] {
+            assert_eq!(vk(name), Ok(0x22), "{name}");
+        }
+        assert_eq!(parse_combo("ctrl+page_down").unwrap(), vec![0x11, 0x22]);
+        assert_eq!(vk("caps_lock"), Ok(0x14));
+        // The context-menu key (VK_APPS), as main's "menu" means it.
+        assert_eq!(vk("Menu"), Ok(0x5D));
+        assert_eq!(vk("_"), Err("unknown key '_'".into()));
     }
 
     #[test]

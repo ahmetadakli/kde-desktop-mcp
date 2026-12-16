@@ -57,20 +57,43 @@ const ALIASES: &[(&str, &str)] = &[
     ("escape", "ESC"),
     ("del", "DELETE"),
     ("pgup", "PAGEUP"),
+    ("prior", "PAGEUP"),
     ("pgdn", "PAGEDOWN"),
+    ("pgdown", "PAGEDOWN"),
+    ("pagedn", "PAGEDOWN"),
+    ("next", "PAGEDOWN"),
     ("space", "SPACE"),
     ("tab", "TAB"),
     ("backspace", "BACKSPACE"),
+    // The context-menu key: evdev's KEY_MENU is another key (XF86MenuKB).
+    ("menu", "COMPOSE"),
+    ("contextmenu", "COMPOSE"),
+    ("apps", "COMPOSE"),
 ];
 
+/// A key name as the alias tables compare it: lower case, without '_' and
+/// '-' ("Page_Up", "page-up" and "pageup" alike); a one-character name
+/// ("-") stays.
+fn key_norm(name: &str) -> String {
+    let n = name.trim().to_lowercase();
+    match n.chars().count() > 1 {
+        true => n.replace(['_', '-'], ""),
+        false => n,
+    }
+}
+
 pub fn keycode(name: &str) -> R<KeyCode> {
-    let lower = name.to_lowercase();
-    let n = ALIASES
+    let norm = key_norm(name);
+    let alias = ALIASES.iter().find(|(a, _)| *a == norm).map(|(_, k)| *k);
+    // evdev's own names first, some with '_' (KEY_BRIGHTNESS_CYCLE).
+    let names = match alias {
+        Some(k) => vec![k.to_string()],
+        None => vec![name.trim().to_uppercase(), norm.to_uppercase()],
+    };
+    names
         .iter()
-        .find(|(a, _)| *a == lower)
-        .map(|(_, k)| k.to_string())
-        .unwrap_or_else(|| name.to_uppercase());
-    KeyCode::from_str(&format!("KEY_{n}")).map_err(|_| format!("unknown key '{name}'"))
+        .find_map(|n| KeyCode::from_str(&format!("KEY_{n}")).ok())
+        .ok_or_else(|| format!("unknown key '{name}'"))
 }
 
 pub fn button_code(button: &str) -> R<KeyCode> {
@@ -311,5 +334,46 @@ mod tests {
         assert_eq!(parse_combo("enter").unwrap(), vec![KeyCode::KEY_ENTER]);
         assert_eq!(parse_combo("pgdn").unwrap(), vec![KeyCode::KEY_PAGEDOWN]);
         assert!(parse_combo("ctrl+nosuchkey").is_err());
+    }
+
+    #[test]
+    fn page_keys_take_every_usual_spelling() {
+        for name in ["pageup", "page_up", "Page-Up", "PAGE_UP", "pgup", "prior"] {
+            assert_eq!(keycode(name).unwrap(), KeyCode::KEY_PAGEUP, "{name}");
+        }
+        for name in [
+            "pagedown",
+            "page_down",
+            "Page_Down",
+            "pgdn",
+            "pgdown",
+            "next",
+        ] {
+            assert_eq!(keycode(name).unwrap(), KeyCode::KEY_PAGEDOWN, "{name}");
+        }
+        assert_eq!(
+            parse_combo("ctrl+Page_Down").unwrap(),
+            vec![KeyCode::KEY_LEFTCTRL, KeyCode::KEY_PAGEDOWN]
+        );
+        // Other names with '_' or '-' and evdev's own with '_'.
+        assert_eq!(keycode("caps_lock").unwrap(), KeyCode::KEY_CAPSLOCK);
+        assert_eq!(keycode("Back-Space").unwrap(), KeyCode::KEY_BACKSPACE);
+        assert_eq!(
+            keycode("brightness_cycle").unwrap(),
+            KeyCode::KEY_BRIGHTNESS_CYCLE
+        );
+        assert_eq!(keycode("page_upp").unwrap_err(), "unknown key 'page_upp'");
+    }
+
+    #[test]
+    fn menu_is_the_context_menu_key() {
+        // xkb maps KEY_COMPOSE to Menu, which opens a context menu;
+        // KEY_MENU is XF86MenuKB.
+        assert_eq!(keycode("menu").unwrap(), KeyCode::KEY_COMPOSE);
+        assert_eq!(keycode("Menu").unwrap(), KeyCode::KEY_COMPOSE);
+        assert_eq!(
+            parse_combo("shift+menu").unwrap(),
+            vec![KeyCode::KEY_LEFTSHIFT, KeyCode::KEY_COMPOSE]
+        );
     }
 }
