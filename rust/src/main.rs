@@ -6344,7 +6344,7 @@ impl<B: Backend> Server<B> {
             Fit::Filtered(_) | Fit::Wrong => {}
         }
         if before.as_deref() != Some(now.as_str()) {
-            return Err(t.reply(&written_mismatch(&now, text, how)));
+            return Err(t.reply(&written_mismatch(&now, text, how, not_typed.as_deref())));
         }
         let shown = shown_value(&now);
         let what = match (not_typed, keyboard) {
@@ -8912,14 +8912,24 @@ enum Written {
     Refused,
 }
 
-/// The reply when a written field holds something else than `text`.
-fn written_mismatch(now: &str, text: &str, how: &str) -> String {
+/// The reply when a written field holds something else than `text`:
+/// `not_typed` why it was not typed instead. The write went out and
+/// changed the field (`delivery::SENT_CHANGED`): no "maybe sent".
+fn written_mismatch(now: &str, text: &str, how: &str, not_typed: Option<&str>) -> String {
+    let why = match text.trim_end_matches('\n').contains('\n') && !now.contains('\n') {
+        true => "it holds no line break: a single-line field takes none",
+        false => "it may limit or reformat input",
+    };
+    let not_typed = match not_typed {
+        Some(n) => format!("; not typed instead: {n}"),
+        None => String::new(),
+    };
     format!(
-        "written, but the field now holds {} ({} chars, {} asked{how}); \
-         it may limit or reformat input",
+        "written, but the field now holds {} ({} chars, {} asked{how}); {why}{not_typed}; {}",
         shown_value(now),
         now.chars().count(),
-        text.chars().count()
+        text.chars().count(),
+        delivery::SENT_CHANGED
     )
 }
 
@@ -9542,6 +9552,9 @@ mod tests {
     /// it (and its combo box shows it).
     #[derive(Default)]
     struct FakeSemantic {
+        /// `set_text` (the accessibility write) leaves the field (`field`)
+        /// holding this of the text, when Some; else it changes nothing.
+        write: std::cell::Cell<Option<FakeMask>>,
         /// `select_item`: None: no Selection interface; Some(true): picks
         /// the entry; Some(false): only marks it selected, as Qt's hidden
         /// combo box list does.
@@ -10238,9 +10251,12 @@ mod tests {
             }
             Ok(field.unwrap_or_default())
         }
-        async fn set_text(&self, _: &u32, _: &str) -> R<bool> {
-            if self.field.borrow().is_some() {
+        async fn set_text(&self, _: &u32, text: &str) -> R<bool> {
+            if let Some(f) = self.field.borrow_mut().as_mut() {
                 self.keys.borrow_mut().push("write".into());
+                if let Some(write) = self.sem.write.get() {
+                    *f = write(text);
+                }
             }
             Ok(true)
         }
@@ -14874,6 +14890,44 @@ mod tests {
                     .contains("written, but the field now holds \"05551234\" (8 chars, 11 asked"),
                 "{r}"
             );
+        });
+    }
+
+    #[test]
+    fn set_text_says_why_text_with_a_line_break_was_cut_and_that_it_was_sent() {
+        local(async {
+            let mut s = session("multiline");
+            *s.field.borrow_mut() = Some(String::new());
+            // A single-line field keeps the first line of what is written.
+            s.sem
+                .write
+                .set(Some(|t| t.split('\n').next().unwrap_or("").to_string()));
+            let id = focus_id(&mut s, 2).await;
+            s.keys.borrow_mut().clear();
+            let r = call_tool(
+                &mut s,
+                3,
+                "set_text",
+                json!({"id": id, "text": "Merhaba,\nyarın görüşelim."}),
+            )
+            .await;
+            assert_eq!(r["result"]["isError"], true, "{r}");
+            let text = reply_text(&r);
+            assert!(
+                text.starts_with(
+                    "Error executing tool set_text: written, but the field now holds \
+                     \"Merhaba,\" (8 chars, 25 asked); it holds no line break: a single-line \
+                     field takes none; not typed instead: text with a line break is never \
+                     typed (Enter could submit it); sent: the field changed, look before \
+                     retrying\n"
+                ),
+                "{r}"
+            );
+            assert!(!text.contains("maybe sent"), "{r}");
+            // Not typed: nothing but the write went out.
+            let keys = s.keys.borrow();
+            assert!(!keys.iter().any(|k| k.starts_with("down")), "{keys:?}");
+            assert_eq!(keys.iter().filter(|k| *k == "write").count(), 1);
         });
     }
 
