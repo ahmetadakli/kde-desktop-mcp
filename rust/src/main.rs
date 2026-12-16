@@ -1743,6 +1743,46 @@ fn check_dialog_path(path: &std::path::Path, action: &str) -> R<()> {
 /// Roles that take typed text without the editable state.
 const TEXT_SINKS: [&str; 2] = ["terminal", "console"];
 
+/// Roles that take no typed text unless the platform marks them editable:
+/// type_text refuses them before sending anything. Not lists, tables,
+/// trees and their items (typing selects an entry, fills a spreadsheet's
+/// cell), panels and fillers (an app's own widget), documents and windows
+/// (an app whose focus the platform does not tell).
+const NOT_TEXT_ROLES: [&str; 23] = [
+    "push button",
+    "button",
+    "toggle button",
+    "check box",
+    "radio button",
+    "link",
+    "hyperlink",
+    "menu item",
+    "check menu item",
+    "radio menu item",
+    "page tab",
+    "tab item",
+    "section",
+    "paragraph",
+    "heading",
+    "label",
+    "static",
+    "image",
+    "separator",
+    "tool bar",
+    "status bar",
+    "landmark",
+    "article",
+];
+
+/// Whether typed text may go into `info`: marked editable, a terminal
+/// (TEXT_SINKS), or of a role not known to take no text (NOT_TEXT_ROLES).
+fn takes_text<Id>(info: &Info<Id>) -> bool {
+    let role = info.role.as_str();
+    info.states.contains(&"editable")
+        || TEXT_SINKS.contains(&role)
+        || !NOT_TEXT_ROLES.contains(&role)
+}
+
 /// One end of a drag before the element (if any) is measured.
 enum DragEnd<Id> {
     Element(Id),
@@ -7186,17 +7226,33 @@ impl<B: Backend> Server<B> {
     async fn type_text(&self, a: &Json) -> R<String> {
         let text = req_s(a, "text")?;
         let app = self.require_input_front().await?;
-        if let Some(f) = self.b.focused().await
-            && render::is_protected_role(&f.info.role)
-            && !self.passwords_allowed(&f.app)
-        {
-            return Err(self.password_refusal("type_text", &f.app.to_lowercase()));
-        }
         // A trailing newline is pressed as Enter: inserted or pasted, it
         // does not submit a single-line field (a browser's address bar, a
         // search box). Newlines inside the text stay text.
         let body = text.trim_end_matches('\n');
         let enters = text.len() - body.len();
+        if let Some(f) = self.b.focused().await {
+            if render::is_protected_role(&f.info.role) && !self.passwords_allowed(&f.app) {
+                return Err(self.password_refusal("type_text", &f.app.to_lowercase()));
+            }
+            // Text for an element that takes none would go nowhere, or
+            // (pasted) stay on the clipboard: a 662-char message went to a
+            // chat app's search results this way. Only when the focus is
+            // the app's in front (not one left from before a switch).
+            if !body.is_empty()
+                && f.app.eq_ignore_ascii_case(&app)
+                && self.is_allowed(&f.app)
+                && !takes_text(&f.info)
+            {
+                let rid = self.add_ref(&f.id, &f.info, &f.app.to_lowercase()).await;
+                return Err(format!(
+                    "the focus is on {}, which takes no text; nothing sent. Focus the text \
+                     field first (click or focus it, or key tab), then type; key sends \
+                     shortcuts",
+                    render::describe_focused(&f.info, rid)
+                ));
+            }
+        }
         let note = match body.is_empty() {
             true => String::new(),
             false => self.b.type_text(body).await?,
@@ -7281,6 +7337,7 @@ impl<B: Backend> Server<B> {
         };
         if typing && !info.states.contains(&"editable") && !TEXT_SINKS.contains(&info.role.as_str())
         {
+            // A role NOT_TEXT_ROLES does not name: it may or may not.
             note.push_str(" (not an editable field: check where the text went)");
         }
         note
@@ -11623,6 +11680,7 @@ mod tests {
             );
             // Another window of the same app is activated too.
             s.keys.borrow_mut().clear();
+            s.focus.borrow_mut().states = vec!["focused", "editable"];
             let r = call_tool(
                 &mut s,
                 3,
@@ -12353,10 +12411,12 @@ mod tests {
     fn typing_reports_focus_and_warns_off_a_text_field() {
         local(async {
             let mut s = session("focusnote");
+            // An app's own widget: maybe it takes text, maybe not.
+            s.focus.borrow_mut().role = "panel".into();
             let r = call_tool(&mut s, 2, "type_text", json!({"text": "hi"})).await;
             let text = r["result"]["content"][0]["text"].as_str().unwrap();
             assert!(
-                text.starts_with("typed 2 chars into fake; focus: [1] push button \"OK\""),
+                text.starts_with("typed 2 chars into fake; focus: [1] panel \"OK\""),
                 "{text}"
             );
             assert!(
@@ -12366,8 +12426,68 @@ mod tests {
             let r = call_tool(&mut s, 3, "key", json!({"combo": "a"})).await;
             let text = r["result"]["content"][0]["text"].as_str().unwrap();
             // The same element again: the same id.
-            assert!(text.contains("; focus: [1] push button \"OK\""), "{text}");
+            assert!(text.contains("; focus: [1] panel \"OK\""), "{text}");
             assert!(!text.contains("not an editable"), "{text}");
+        });
+    }
+
+    #[test]
+    fn typing_into_an_element_that_takes_no_text_is_refused_before_sending() {
+        local(async {
+            let mut s = session("type-no-field");
+            // Ferdium: the focus on a chat's search results, not its box.
+            *s.focus.borrow_mut() = Info {
+                states: vec!["focused"],
+                actions: Vec::new(),
+                ..fake_node("section", "Arama sonuçları.", &[])
+            };
+            *s.field.borrow_mut() = Some(String::new());
+            let args = json!({"text": "Merhaba, yarın görüşelim mi?"});
+            let r = call_tool(&mut s, 2, "type_text", args.clone()).await;
+            assert!(
+                error_text(&r).starts_with(
+                    "the focus is on [1] section \"Arama sonuçları.\", which takes no text; \
+                     nothing sent. Focus the text field first (click or focus it, or key tab), \
+                     then type; key sends shortcuts\n"
+                ),
+                "{r}"
+            );
+            assert_eq!(s.field.borrow().as_deref(), Some(""));
+            assert!(s.keys.borrow().is_empty(), "{:?}", s.keys.borrow());
+            // A newline alone is Enter, which a button or a list takes.
+            let r = call_tool(&mut s, 3, "type_text", json!({"text": "\n"})).await;
+            assert_ne!(r["result"]["isError"], true, "{r}");
+            assert_eq!(*s.keys.borrow(), vec!["down enter", "up enter"]);
+            // Marked editable (a contenteditable section), a terminal, or a
+            // role that may take text (a spreadsheet's cell): typed.
+            for (role, states) in [
+                ("section", vec!["focused", "editable"]),
+                ("terminal", vec!["focused"]),
+                ("table cell", vec!["focused"]),
+                ("frame", vec!["active"]),
+            ] {
+                *s.field.borrow_mut() = Some(String::new());
+                {
+                    let mut f = s.focus.borrow_mut();
+                    f.role = role.into();
+                    f.states = states;
+                }
+                let r = call_tool(&mut s, 4, "type_text", args.clone()).await;
+                assert_ne!(r["result"]["isError"], true, "{role}: {r}");
+                assert_eq!(
+                    s.field.borrow().as_deref(),
+                    Some("Merhaba, yarın görüşelim mi?"),
+                    "{role}"
+                );
+            }
+            // The focus another app holds (one read before the switch to
+            // this one) is no reason to refuse.
+            s.focus.borrow_mut().role = "push button".into();
+            *s.focus_app.borrow_mut() = "other".into();
+            *s.field.borrow_mut() = Some(String::new());
+            let r = call_tool(&mut s, 5, "type_text", json!({"text": "x"})).await;
+            assert_ne!(r["result"]["isError"], true, "{r}");
+            assert_eq!(s.field.borrow().as_deref(), Some("x"));
         });
     }
 
@@ -13904,6 +14024,7 @@ mod tests {
     fn a_trailing_newline_is_pressed_as_enter() {
         local(async {
             let mut s = session("type-enter");
+            s.focus.borrow_mut().role = "entry".into();
             let r = call_tool(&mut s, 2, "type_text", json!({"text": "abc\n"})).await;
             assert!(
                 reply_text(&r).contains("typed 3 chars into fake, then pressed Enter"),
