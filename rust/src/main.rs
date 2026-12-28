@@ -1017,7 +1017,7 @@ struct ShotMap {
 impl ShotMap {
     /// From the image size in pixels and the screen area it shows.
     fn new((iw, ih): (u32, u32), (x, y, w, h): (f64, f64, f64, f64)) -> Option<Self> {
-        (iw > 0 && ih > 0 && w > 0.0 && h > 0.0).then(|| ShotMap {
+        (iw > 0 && ih > 0 && w > 0.0 && h > 0.0).then_some(ShotMap {
             x,
             y,
             sx: w / iw as f64,
@@ -1051,7 +1051,7 @@ fn region_frac(
 ) -> Option<shot::Frac> {
     let (x0, y0) = (x.max(ax), y.max(ay));
     let (x1, y1) = ((x + w).min(ax + aw), (y + h).min(ay + ah));
-    (aw > 0.0 && ah > 0.0 && x1 > x0 && y1 > y0).then(|| shot::Frac {
+    (aw > 0.0 && ah > 0.0 && x1 > x0 && y1 > y0).then_some(shot::Frac {
         x: (x0 - ax) / aw,
         y: (y0 - ay) / ah,
         w: (x1 - x0) / aw,
