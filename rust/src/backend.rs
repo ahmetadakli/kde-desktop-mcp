@@ -1,6 +1,6 @@
 //! Platform-neutral contract between the MCP tool layer and a desktop backend.
 //!
-//! The tool layer (main.rs) owns ids, the allowlist, tree rendering and the
+//! The tool layer (`server`) owns ids, the allowlist, tree rendering and the
 //! order of fallbacks. A backend only knows how to read and drive its
 //! platform's accessibility tree and input devices.
 

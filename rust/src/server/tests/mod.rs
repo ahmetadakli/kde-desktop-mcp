@@ -1,0 +1,29 @@
+//! Tests of the tool layer over a fake backend.
+
+mod act;
+mod batch;
+mod content;
+mod delivery;
+mod doctor;
+mod fake;
+mod file_dialog;
+mod held;
+mod launch;
+mod locate;
+mod menu;
+mod observe;
+mod permission;
+mod protocol;
+mod reads;
+mod refs;
+mod screenshot;
+mod select;
+mod self_guard;
+mod set_text;
+mod support;
+mod surfaces;
+mod takeover;
+mod tree;
+mod typing;
+mod wait;
+mod windows;

@@ -26,11 +26,12 @@ list like `[55] button "Save"` and acts on an element by its number.
 | Windows | KWin scripting (D-Bus) | Hyprland socket: `clients`, `monitors`, dispatchers, batched in one request | `SetForegroundWindow` |
 | Screenshot (fallback) | KWin `ScreenShot2` (D-Bus); else `spectacle` | `grim` | GDI |
 
-The code lives in `rust/src/`: `main.rs` holds the MCP protocol, the
-allowlist, element ids and the tools; `render.rs` the tree and search output;
-`backend.rs` defines the platform interface. Platform code is in `linux/`
-(KDE and Hyprland share an AT-SPI layer) and `windows/`. Claude sees the same
-tools on every platform.
+The code lives in `rust/src/`: `server/` is the tool layer (MCP protocol,
+allowlist, element ids, and each tool in `server/tools/<name>.rs`), `render/`
+the tree and search output, `backend.rs` the platform interface, `linux/` (KDE
+and Hyprland share an AT-SPI layer) and `windows/` the platforms. Claude sees
+the same tools on every platform. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+says what is where.
 
 The desktop is chosen automatically: Windows on Windows; on Linux, Hyprland if
 `HYPRLAND_INSTANCE_SIGNATURE` is set, otherwise KDE. To choose by hand on
