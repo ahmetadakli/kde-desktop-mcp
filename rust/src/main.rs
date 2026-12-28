@@ -15,12 +15,12 @@ mod launch_pick;
 mod linux;
 mod policy;
 mod render;
+mod schemas;
 mod selfguard;
 mod semantic;
 mod shot;
 mod spill;
 mod takeover;
-mod tools;
 mod trace;
 mod update;
 #[cfg(windows)]
@@ -779,10 +779,10 @@ fn terminal_query(window: &str) -> Option<&str> {
         .then(|| rest.trim())
 }
 
-/// An input tool's `window` argument (tools::WINDOW_TOOLS), trimmed; None
+/// An input tool's `window` argument (schemas::WINDOW_TOOLS), trimmed; None
 /// when absent, empty, or the tool takes none.
 fn window_arg(tool: &str, a: &Json) -> R<Option<String>> {
-    if !tools::WINDOW_TOOLS.contains(&tool) {
+    if !schemas::WINDOW_TOOLS.contains(&tool) {
         return Ok(None);
     }
     match a.get("window") {
@@ -1096,9 +1096,9 @@ enum Observe {
 }
 
 /// A tool's `observe` argument; None when the tool reports no effect
-/// (tools::OBSERVE_TOOLS).
+/// (schemas::OBSERVE_TOOLS).
 fn observe_arg(tool: &str, a: &Json) -> R<Option<Observe>> {
-    if !tools::OBSERVE_TOOLS.contains(&tool) {
+    if !schemas::OBSERVE_TOOLS.contains(&tool) {
         return Ok(None);
     }
     // Without `observe` nothing is measured, so plain input stays as fast
@@ -1121,7 +1121,7 @@ fn observe_arg(tool: &str, a: &Json) -> R<Option<Observe>> {
             other => {
                 return Err(format!(
                     "observe '{other}': use one of {}",
-                    tools::OBSERVE_KINDS.join(", ")
+                    schemas::OBSERVE_KINDS.join(", ")
                 ));
             }
         }),
@@ -4415,7 +4415,7 @@ impl<B: Backend> Server<B> {
             desktop: desktop_arg(a)?,
         };
         if let Some(st) = &change.state
-            && !tools::WINDOW_STATES.contains(&st.as_str())
+            && !schemas::WINDOW_STATES.contains(&st.as_str())
         {
             return Err(format!(
                 "state must be maximize, minimize or restore, not '{st}'"
@@ -7462,7 +7462,7 @@ impl<B: Backend> Server<B> {
                 keys.into_iter().map(Held::Key).collect()
             }
             (None, Some(b)) => {
-                if !tools::BUTTONS.contains(&b) {
+                if !schemas::BUTTONS.contains(&b) {
                     return Err(format!("unknown button '{b}' (left, right, middle)"));
                 }
                 vec![Held::Button(b.to_string())]
@@ -8306,8 +8306,8 @@ impl<B: Backend> Server<B> {
             .get("steps")
             .and_then(Json::as_array)
             .ok_or("missing array argument 'steps'")?;
-        let steps =
-            flow::parse(raw, tools::is_tool).map_err(|e| format!("not run (nothing sent): {e}"))?;
+        let steps = flow::parse(raw, schemas::is_tool)
+            .map_err(|e| format!("not run (nothing sent): {e}"))?;
         // A step with `window` activates a window: input too.
         let input = steps.iter().flat_map(flow::Step::calls).any(|c| {
             INPUT_TOOLS.contains(&c.tool.as_str())
@@ -9178,11 +9178,11 @@ async fn handle<B: Backend>(server: &Server<B>, msg: &Json) -> Option<Json> {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "desktop", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": tools::INSTRUCTIONS,
+                    "instructions": schemas::INSTRUCTIONS,
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({ "tools": tools::tools() }),
+            "tools/list" => json!({ "tools": schemas::tools() }),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("");
                 let args = params
@@ -11908,7 +11908,7 @@ mod tests {
             let text = r["result"]["instructions"].as_str().unwrap();
             // Claude Code shows at most 4096 characters of it.
             assert!(text.chars().count() < 3000, "{}", text.len());
-            let names: Vec<Json> = tools::tools()
+            let names: Vec<Json> = schemas::tools()
                 .as_array()
                 .unwrap()
                 .iter()
@@ -13042,16 +13042,16 @@ mod tests {
     #[test]
     fn every_enum_value_in_the_schemas_is_taken() {
         // The schemas offer these values; the handlers must take each one.
-        for s in tools::WAIT_STATES {
+        for s in schemas::WAIT_STATES {
             assert_eq!(WaitState::parse(s).unwrap().name(), s);
         }
         let file = std::env::temp_dir().join(format!("desktop-mcp-en-{}", std::process::id()));
         std::fs::write(&file, "x").unwrap();
-        for a in tools::DIALOG_ACTIONS {
+        for a in schemas::DIALOG_ACTIONS {
             assert!(check_dialog_path(&file, a).is_ok(), "{a}");
         }
         std::fs::remove_file(&file).unwrap();
-        for k in tools::OBSERVE_KINDS {
+        for k in schemas::OBSERVE_KINDS {
             let a = json!({ "observe": k });
             assert!(observe_arg("click", &a).is_ok(), "{k}");
         }

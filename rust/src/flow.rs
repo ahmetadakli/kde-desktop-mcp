@@ -548,9 +548,9 @@ mod tests {
 
     #[test]
     fn the_documented_examples_parse() {
-        for example in crate::tools::BATCH_EXAMPLES {
+        for example in crate::schemas::BATCH_EXAMPLES {
             let steps: Json = serde_json::from_str(example).unwrap();
-            parse(steps.as_array().unwrap(), crate::tools::is_tool).unwrap();
+            parse(steps.as_array().unwrap(), crate::schemas::is_tool).unwrap();
         }
     }
 
