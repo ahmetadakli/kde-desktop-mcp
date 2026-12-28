@@ -23,6 +23,9 @@ use crate::backend::{Activated, Backend, Launched, R, WindowChange, WindowGeo};
 pub const NOTHING_SENT: &str = "nothing sent";
 /// The marker of an error after input was, or may have been, sent.
 pub const MAYBE_SENT: &str = "maybe sent: look before retrying";
+/// What an error says instead of MAYBE_SENT when its input verifiably
+/// went out: a written field, read back, holds something else.
+pub const SENT_CHANGED: &str = "sent: the field changed, look before retrying";
 
 tokio::task_local! {
     /// Whether the call running in this `track` scope wrote anything.
@@ -107,7 +110,7 @@ async fn write<T>(f: impl Future<Output = R<T>>) -> R<T> {
 pub fn error(e: String, wrote: bool) -> String {
     let marker = if wrote { MAYBE_SENT } else { NOTHING_SENT };
     let e = if wrote { unsay_nothing(e) } else { e };
-    if e.contains(marker) {
+    if e.contains(marker) || (wrote && e.contains(SENT_CHANGED)) {
         e
     } else {
         format!("{e}; {marker}")

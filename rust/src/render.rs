@@ -1033,6 +1033,10 @@ pub const TITLE_ROLES: [&str; 6] = [
 enum Hit {
     /// The name equals the query (`fold`ed).
     Exact,
+    /// The text, not the name, equals the query: below a name that does
+    /// (a page's button named "close Kapat" showing "Kapat" against a
+    /// button named "Kapat").
+    TextExact,
     /// Name or text contains the query; with `role` given, the role too.
     Partial,
     /// Without accents, name or text contain every word of the query, in
@@ -1387,7 +1391,7 @@ fn matches<Id>(info: &Info<Id>, q: &Query, role: &str) -> Option<Hit> {
     // button named "Ara" is still the one meant.
     let text = fold(&text_preview(info, FIND_TEXT_LIMIT));
     if !q.text.is_empty() && text == q.text && !editable(info) {
-        return Some(Hit::Exact);
+        return Some(Hit::TextExact);
     }
     let mut hay = name;
     hay.push(' ');
@@ -1427,18 +1431,27 @@ fn is_title<Id>(info: &Info<Id>, role: &str) -> bool {
     role.is_empty() && TITLE_ROLES.contains(&info.role.as_str())
 }
 
-/// Rank of a match, lower first: exact and partial matches of other
-/// elements, then of titles, then loose ones (other elements first).
+/// Rank of a match, lower first: exact (by name, then by text) and
+/// partial matches of other elements, then of titles, then loose ones
+/// (other elements first).
 fn rank(hit: Hit, title: bool) -> u8 {
     match (hit, title) {
         (Hit::Exact, false) => 0,
-        (Hit::Partial, false) => 1,
-        (Hit::Exact, true) => 2,
-        (Hit::Partial, true) => 3,
-        (Hit::Loose, false) => 4,
-        (Hit::Loose, true) => 5,
+        (Hit::TextExact, false) => 1,
+        (Hit::Partial, false) => 2,
+        (Hit::Exact, true) => 3,
+        (Hit::TextExact, true) => 4,
+        (Hit::Partial, true) => 5,
+        (Hit::Loose, false) => LOOSE_RANK,
+        (Hit::Loose, true) => LOOSE_RANK + 1,
     }
 }
+
+/// The rank of a loose match (`rank`): those count only without others.
+const LOOSE_RANK: u8 = 6;
+
+/// Number of ranks `rank` gives.
+const RANKS: usize = LOOSE_RANK as usize + 2;
 
 /// Python `find`: depth-first, hidden subtrees skipped, case-insensitive
 /// substring match over name and text (and role, when `role` is given).
@@ -1452,33 +1465,67 @@ pub fn find<Id: Clone + Eq + Hash>(
     max_results: usize,
 ) -> Result<Vec<Id>, Vec<Id>> {
     let q = Query::new(query);
-    // Hits by rank: exact or partial ones, titles, loose ones, loose titles.
-    let mut tiers: [Vec<Id>; 4] = Default::default();
+    // Hits by rank: exact or partial ones, titles, loose ones, loose titles;
+    // each with the index of its root and where it sits (as `locate_all`).
+    let mut tiers: [Vec<(Id, usize, u8)>; 4] = Default::default();
     let mut missing = Vec::new();
+    // Per root: it shows a tab strip outside its pages (a browser).
+    let mut tabbed = vec![false; roots.len()];
+    let chrome = |tabbed: &[bool], w: usize, at: u8| tabbed[w] && at & (IN_PAGE | IN_DIALOG) == 0;
+    // Exact or partial matches outside a browser's chrome so far.
+    let mut firsts = 0;
     // None is the synthetic root whose children are `roots`.
-    let mut stack: Vec<Option<&Id>> = vec![None];
+    let mut stack: Vec<(Option<&Id>, usize, u8)> = vec![(None, 0, 0)];
     let mut seen = 0;
-    while let Some(node) = stack.pop() {
-        if tiers[0].len() >= max_results || seen >= FIND_MAX_SEEN {
+    while let Some((node, w, at)) = stack.pop() {
+        if firsts >= max_results || seen >= FIND_MAX_SEEN {
             break;
         }
         seen += 1;
         let tier_of = |info: &Info<Id>| {
             matches(info, &q, role).map(|hit| match rank(hit, is_title(info, role)) {
-                0 | 1 => 0,
-                2 | 3 => 1,
-                r => r as usize - 2,
+                0..=2 => 0,
+                3..=5 => 1,
+                r => (r - LOOSE_RANK) as usize + 2,
             })
         };
         let (kids, parent_tier): (&[Id], _) = match node {
             None => (roots, None),
             Some(o) => (&cache[o].children, tier_of(&cache[o])),
         };
-        for (c, info) in get(cache, kids, &mut missing).into_iter().rev() {
-            if !info.showing {
-                continue;
+        let mut below = at & (IN_PAGE | IN_DIALOG);
+        if let Some(o) = node {
+            let info = &cache[o];
+            if info.role == TAB_STRIP_ROLE && at & IN_PAGE == 0 {
+                tabbed[w] = true;
             }
-            stack.push(Some(c));
+            if info.role == PAGE_ROLE {
+                below |= IN_PAGE;
+            }
+            if is_dialog(info) && *o != roots[w] {
+                below |= IN_DIALOG;
+            }
+        }
+        let kids: Vec<_> = get(cache, kids, &mut missing)
+            .into_iter()
+            .filter(|(_, i)| i.showing)
+            .collect();
+        let infos: Vec<&Info<Id>> = kids.iter().map(|k| k.1).collect();
+        let parent_role = node.map_or("", |o| cache[o].role.as_str());
+        let own = window_buttons(parent_role, &infos);
+        for ((c, info), own) in kids.into_iter().zip(own).rev() {
+            let w = match node {
+                None => roots.iter().position(|r| r == c).unwrap_or(0),
+                Some(_) => w,
+            };
+            let mut bits = below;
+            if own {
+                bits |= WINDOW_BUTTON;
+            }
+            if parent_role != "page tab" && button_named(info, &WINDOW_BUTTON_NAMES[..2]) {
+                bits |= CLOSE_NAMED;
+            }
+            stack.push((Some(c), w, bits));
             if let Some(tier) = tier_of(info) {
                 // A text leaf repeating its parent, which is listed as
                 // high: the parent's line says it all.
@@ -1486,16 +1533,27 @@ pub fn find<Id: Clone + Eq + Hash>(
                     && info.children.is_empty()
                     && node.is_some_and(|o| echoes_parent(info, &cache[o]));
                 if !echo {
-                    tiers[tier].push(c.clone());
+                    if tier == 0 && !chrome(&tabbed, w, bits) {
+                        firsts += 1;
+                    }
+                    tiers[tier].push((c.clone(), w, bits));
                 }
             }
         }
     }
-    let [mut hits, titles, loose, loose_titles] = tiers;
+    // A browser's page before its chrome, the window's own buttons last.
+    for tier in &mut tiers {
+        tier.sort_by_key(|&(_, w, at)| {
+            let own = at & WINDOW_BUTTON != 0 || (at & CLOSE_NAMED != 0 && chrome(&tabbed, w, at));
+            (own, chrome(&tabbed, w, at))
+        });
+    }
+    let [hits, titles, loose, loose_titles] = tiers.map(|t| t.into_iter().map(|h| h.0));
+    let mut hits: Vec<Id> = hits.take(max_results).collect();
     let room = max_results.saturating_sub(hits.len());
-    hits.extend(titles.into_iter().take(room));
+    hits.extend(titles.take(room));
     if hits.is_empty() {
-        hits.extend(loose.into_iter().chain(loose_titles).take(max_results));
+        hits.extend(loose.chain(loose_titles).take(max_results));
     }
     done(hits, missing)
 }
@@ -1572,9 +1630,69 @@ const TAB_STRIP_ROLE: &str = "page tab list";
 /// Where a match sits (`locate_all`): bits of these.
 const IN_PAGE: u8 = 1;
 const IN_DIALOG: u8 = 2;
+/// One of a window's own buttons (`window_buttons`).
+const WINDOW_BUTTON: u8 = 4;
+/// A button named like a window's close button, not in a tab: one of the
+/// window's own when it sits in a browser's chrome (Firefox draws its
+/// title bar's buttons beside the tab strip, often only "Close").
+const CLOSE_NAMED: u8 = 8;
+
+/// Names of a window's own buttons (close, minimize, maximize, restore)
+/// as KWin, GTK, Firefox and Windows give them, in English and Turkish;
+/// the close button's first.
+const WINDOW_BUTTON_NAMES: [&str; 17] = [
+    "close",
+    "kapat",
+    "minimize",
+    "minimise",
+    "maximize",
+    "maximise",
+    "restore",
+    "restore down",
+    "simge durumuna küçült",
+    "küçült",
+    "en aza indir",
+    "ekranı kapla",
+    "büyüt",
+    "ekrana sığdır",
+    "önceki boyutuna getir",
+    "geri yükle",
+    "aşağı geri yükle",
+];
+
+/// Whether `info` is a button named one of `names` (`fold`ed).
+fn button_named<Id>(info: &Info<Id>, names: &[&str]) -> bool {
+    if !DIALOG_BUTTON_ROLES.contains(&info.role.as_str()) {
+        return false;
+    }
+    let name = fold(&info.name);
+    names.iter().any(|w| fold(w) == name)
+}
+
+/// Which of `kids` (the showing children of an element of role
+/// `parent_role`) are buttons of the window itself, never picked by a
+/// query while anything else matches: all buttons of a title bar
+/// (Windows), else the buttons named like them (WINDOW_BUTTON_NAMES) when
+/// at least two sit side by side (KWin's and GTK's title bars, Firefox's
+/// beside its tabs).
+fn window_buttons<Id>(parent_role: &str, kids: &[&Info<Id>]) -> Vec<bool> {
+    let button = |c: &&Info<Id>| DIALOG_BUTTON_ROLES.contains(&c.role.as_str());
+    if parent_role == "title bar" {
+        return kids.iter().map(button).collect();
+    }
+    let named: Vec<bool> = kids
+        .iter()
+        .map(|c| button_named(c, &WINDOW_BUTTON_NAMES))
+        .collect();
+    if named.iter().filter(|n| **n).count() >= 2 {
+        named
+    } else {
+        vec![false; kids.len()]
+    }
+}
 
 /// A match of `locate_all`: the element, the index of its root, and where
-/// it sits (IN_PAGE, IN_DIALOG).
+/// it sits (IN_PAGE, IN_DIALOG, WINDOW_BUTTON, CLOSE_NAMED).
 type Hit3<'a, Id> = (&'a Id, usize, u8);
 
 /// Number of different windows among `hits`.
@@ -1603,7 +1721,12 @@ pub fn locate<Id: Clone + Eq + Hash>(
 /// role, when `role` is given). Window, tab and page titles (TITLE_ROLES)
 /// count only when nothing else matches, and with `titles` false not at
 /// all. Last, those whose name or text has every word of the query, accents
-/// aside. Of these, the ones left after the tie-breaks, which apply in turn
+/// aside. A window's own buttons (`window_buttons`; in a browser's chrome
+/// also one named "Close" outside a tab) count only when nothing else
+/// matches. When the best matches are all in a browser's chrome (rule 6),
+/// none focused or editable, the page's exact or partial matches of a
+/// lower rank are taken instead (a page's "close Kapat" over the chrome's
+/// "Kapat"), and counted in `over_chrome`. Of these, the ones left after the tie-breaks, which apply in turn
 /// while the matches are in several windows of the app (`roots`):
 /// 1. those in a window whose title contains `window` (the tool's
 ///    `window` argument; "" for none) beat the others: the caller named
@@ -1642,7 +1765,7 @@ pub fn locate_all<Id: Clone + Eq + Hash>(
 ) -> Result<Option<Matches<Id>>, Vec<Id>> {
     let q = Query::new(query);
     // Matches per rank, with the index of their root and where they sit.
-    let mut best: [Vec<Hit3<'_, Id>>; 6] = Default::default();
+    let mut best: [Vec<Hit3<'_, Id>>; RANKS] = Default::default();
     let mut missing = Vec::new();
     let mut stack: Vec<Hit3<'_, Id>> = Vec::new();
     // Per root: it shows a tab strip outside its pages (a browser).
@@ -1679,19 +1802,65 @@ pub fn locate_all<Id: Clone + Eq + Hash>(
         }
         // What the children sit in; the root window itself is no dialog
         // inside a window.
-        let mut below = at;
+        let mut below = at & (IN_PAGE | IN_DIALOG);
         if info.role == PAGE_ROLE {
             below |= IN_PAGE;
         }
         if is_dialog(info) && *id != roots[w] {
             below |= IN_DIALOG;
         }
-        for i in showing(&info.children, &mut missing).into_iter().rev() {
-            stack.push((&info.children[i], w, below));
+        let kids = showing(&info.children, &mut missing);
+        let infos: Vec<&Info<Id>> = kids.iter().map(|i| &cache[&info.children[*i]]).collect();
+        let own = window_buttons(&info.role, &infos);
+        for ((i, own), child_info) in kids.into_iter().zip(own).zip(infos).rev() {
+            let mut bits = below;
+            if own {
+                bits |= WINDOW_BUTTON;
+            }
+            if info.role != "page tab" && button_named(child_info, &WINDOW_BUTTON_NAMES[..2]) {
+                bits |= CLOSE_NAMED;
+            }
+            stack.push((&info.children[i], w, bits));
         }
     }
-    let Some(mut hits) = best.into_iter().find(|b| !b.is_empty()) else {
+    // A dialog in the browser's window is no chrome: Firefox draws a
+    // page's confirm() outside the page, in front of it.
+    let chrome = |h: &Hit3<'_, Id>| tabbed[h.1] && h.2 & (IN_PAGE | IN_DIALOG) == 0;
+    let own_button =
+        |h: &Hit3<'_, Id>| h.2 & WINDOW_BUTTON != 0 || (h.2 & CLOSE_NAMED != 0 && chrome(h));
+    // The window's own close, minimize and maximize buttons only when
+    // nothing else matches: Firefox's "Close" beside its tabs closed the
+    // browser for a query meant for the page's button.
+    let mut over_chrome = 0;
+    if best.iter().flatten().any(|h| !own_button(h)) {
+        for b in best.iter_mut() {
+            over_chrome += b.iter().filter(|h| own_button(h) && chrome(h)).count();
+            b.retain(|h| !own_button(h));
+        }
+    }
+    let Some(top) = best.iter().position(|b| !b.is_empty()) else {
         return done(None, missing);
+    };
+    // The page, which anyone can write, never takes a field of the
+    // browser's (its address bar) or the control just focused.
+    let kept = |h: &Hit3<'_, Id>| {
+        let info = &cache[h.0];
+        editable(info) || info.states.contains(&"focused")
+    };
+    // Only the browser's chrome matches best: a page element that matches
+    // less well (its name holds the query) is the one meant rather than
+    // the chrome's, as rule 6 has it for matches of the same rank.
+    let only_chrome = best[top].iter().all(|h| chrome(h) && !kept(h));
+    let page = (top + 1..=rank(Hit::Partial, false) as usize)
+        .find(|r| only_chrome && best[*r].iter().any(|h| h.2 & IN_PAGE != 0));
+    let mut hits = match page {
+        Some(r) => {
+            over_chrome += best[top].len();
+            let mut hits = std::mem::take(&mut best[r]);
+            hits.retain(|h| h.2 & IN_PAGE != 0);
+            hits
+        }
+        None => std::mem::take(&mut best[top]),
     };
     // Rules on the windows (by index in `roots`), in turn.
     let fw = fold(window);
@@ -1716,21 +1885,11 @@ pub fn locate_all<Id: Clone + Eq + Hash>(
     }
     narrow(&mut hits, |h| interactive(&cache[h.0]));
     narrow(&mut hits, |h| !cache[h.0].states.contains(&"disabled"));
-    // A dialog in the browser's window is no chrome: Firefox draws a
-    // page's confirm() outside the page, in front of it.
-    let chrome = |h: &Hit3<'_, Id>| tabbed[h.1] && h.2 & (IN_PAGE | IN_DIALOG) == 0;
-    // The page, which anyone can write, never takes a field of the
-    // browser's (its address bar) or the control just focused.
-    let kept = |h: &Hit3<'_, Id>| {
-        let info = &cache[h.0];
-        editable(info) || info.states.contains(&"focused")
-    };
-    let mut over_chrome = 0;
     if hits.len() > 1
         && hits.iter().any(|h| !chrome(h))
         && !hits.iter().any(|h| chrome(h) && kept(h))
     {
-        over_chrome = hits.iter().filter(|h| chrome(h)).count();
+        over_chrome += hits.iter().filter(|h| chrome(h)).count();
         hits.retain(|h| !chrome(h));
     }
     narrow(&mut hits, |h| cache[h.0].states.contains(&"focused"));
@@ -1785,8 +1944,8 @@ pub fn find_offscreen<Id: Clone + Eq + Hash>(
         stack.extend(info.children.iter().rev());
     }
     // Loose matches only when there is nothing better.
-    let best = hits.iter().map(|h| h.0.min(4)).min();
-    hits.retain(|h| Some(h.0.min(4)) == best);
+    let best = hits.iter().map(|h| h.0.min(LOOSE_RANK)).min();
+    hits.retain(|h| Some(h.0.min(LOOSE_RANK)) == best);
     hits.sort_by_key(|h| (h.0, h.1));
     hits.into_iter()
         .take(max_results)
@@ -3542,6 +3701,34 @@ mod tests {
         assert_eq!(picked(&cache, &["/w"], "kayde", "", "").len(), 3);
     }
 
+    #[test]
+    fn a_name_equal_to_the_query_beats_a_text_equal_to_it() {
+        let mut cache = sample();
+        // A page's icon button named "close Kapat" showing "Kapat", and a
+        // button named "Kapat": no tie.
+        let mut icon = node("push button", "close Kapat", true, &[], &[]);
+        icon.text = Some("Kapat".into());
+        cache.insert("/icon", icon);
+        cache.insert("/b3", node("push button", "Kapat", true, &[], &[]));
+        cache.get_mut("/p").unwrap().children = vec!["/icon", "/b3"];
+        assert_eq!(
+            picked(&cache, &["/w"], "kapat", "", ""),
+            vec![("/b3", "/w")]
+        );
+        // The text still beats a name that only contains the query.
+        cache.get_mut("/b3").unwrap().name = "Kapat ve çık".into();
+        assert_eq!(
+            picked(&cache, &["/w"], "kapat", "", ""),
+            vec![("/icon", "/w")]
+        );
+        // Two texts equal to the query still tie.
+        cache.get_mut("/b3").unwrap().name = "x Kapat".into();
+        cache.get_mut("/b3").unwrap().text = Some("Kapat".into());
+        assert_eq!(picked(&cache, &["/w"], "kapat", "", "").len(), 2);
+        // find lists both kinds with the other exact and partial matches.
+        assert_eq!(find(&cache, &["/w"], "kapat", "", 10).unwrap().len(), 2);
+    }
+
     /// A browser window as Firefox shows it: tool bars with the tab strip
     /// (a close button per tab), a disabled "İleri", the new-tab and
     /// bookmark buttons, then the page with its own buttons.
@@ -3625,6 +3812,134 @@ mod tests {
         c.get_mut("/tabs").unwrap().role = "panel".into();
         let m = located(&c, "Kapat", "push button");
         assert_eq!((m.picked.len(), m.over_chrome), (3, 0));
+    }
+
+    /// `browser()` with Firefox's title bar buttons beside its tabs, and
+    /// the page's "Kapat" an icon button named "close Kapat".
+    fn browser_with_window_buttons() -> Cache<&'static str> {
+        let mut c = browser();
+        c.get_mut("/bar")
+            .unwrap()
+            .children
+            .extend(["/min", "/max", "/wclose"]);
+        let min = node("push button", "Simge durumuna küçült", true, &[], &[]);
+        c.insert("/min", min);
+        c.insert("/max", node("push button", "Ekranı kapla", true, &[], &[]));
+        c.insert("/wclose", node("push button", "Kapat", true, &[], &[]));
+        let mut close = node("push button", "close Kapat", true, &[], &[]);
+        close.text = Some("close Kapat".into());
+        c.insert("/close", close);
+        c
+    }
+
+    #[test]
+    fn the_windows_own_buttons_and_the_chrome_lose_to_a_page_match_of_lower_rank() {
+        let mut c = browser_with_window_buttons();
+        // The window's "Kapat" and the tabs' match exactly, the page's
+        // button only partly: the page's still wins, over the tabs' two
+        // and the window's one.
+        for role in ["push button", ""] {
+            let m = located(&c, "Kapat", role);
+            assert_eq!((m.picked, m.over_chrome), (vec![("/close", "/w")], 3));
+        }
+        // Its text equal to the query: the same.
+        c.get_mut("/close").unwrap().text = Some("Kapat".into());
+        let m = located(&c, "Kapat", "push button");
+        assert_eq!((m.picked, m.over_chrome), (vec![("/close", "/w")], 3));
+        // Without the page's button the tabs' tie; the window's is never
+        // among them.
+        c.get_mut("/close").unwrap().name = "Tamam".into();
+        c.get_mut("/close").unwrap().text = None;
+        let m = located(&c, "Kapat", "push button");
+        assert_eq!(m.picked, vec![("/x1", "/w"), ("/x2", "/w")]);
+        // Nothing else matches: the window's own button is found.
+        let m = located(&c, "Ekranı kapla", "");
+        assert_eq!((m.picked, m.over_chrome), (vec![("/max", "/w")], 0));
+        c.get_mut("/t1").unwrap().children.clear();
+        c.get_mut("/t2").unwrap().children.clear();
+        let m = located(&c, "Kapat", "push button");
+        assert_eq!((m.picked, m.over_chrome), (vec![("/wclose", "/w")], 0));
+        // A focused chrome button is still not taken over by the page.
+        let mut c = browser_with_window_buttons();
+        c.get_mut("/x1").unwrap().states = vec!["focused"];
+        let m = located(&c, "Kapat", "push button");
+        assert_eq!(m.picked, vec![("/x1", "/w")]);
+    }
+
+    #[test]
+    fn a_lone_close_button_beside_the_tabs_is_the_windows_own() {
+        // GNOME's default: Firefox shows only "Kapat" beside its tabs.
+        let mut c = browser();
+        c.get_mut("/bar").unwrap().children.push("/wclose");
+        c.insert("/wclose", node("push button", "Kapat", true, &[], &[]));
+        c.get_mut("/t1").unwrap().children.clear();
+        c.get_mut("/t2").unwrap().children.clear();
+        c.get_mut("/close").unwrap().name = "close Kapat".into();
+        let m = located(&c, "Kapat", "push button");
+        assert_eq!((m.picked, m.over_chrome), (vec![("/close", "/w")], 1));
+        // Outside a browser a lone "Kapat" is an ordinary button: it wins
+        // by its exact name.
+        c.get_mut("/tabs").unwrap().role = "panel".into();
+        let m = located(&c, "Kapat", "push button");
+        assert_eq!((m.picked, m.over_chrome), (vec![("/wclose", "/w")], 0));
+    }
+
+    #[test]
+    fn a_title_bars_buttons_lose_to_anything_else_that_matches() {
+        let mut c = Cache::new();
+        c.insert(
+            "/w",
+            node("frame", "Belge", true, &["active"], &["/tb", "/p"]),
+        );
+        c.insert(
+            "/tb",
+            node("title bar", "", true, &[], &["/min", "/max", "/x"]),
+        );
+        c.insert("/min", node("button", "Minimize", true, &[], &[]));
+        c.insert("/max", node("button", "Maximize", true, &[], &[]));
+        c.insert("/x", node("button", "Close", true, &[], &[]));
+        c.insert("/p", node("panel", "", true, &[], &["/ct"]));
+        c.insert("/ct", node("button", "Close tab", true, &[], &[]));
+        assert_eq!(picked(&c, &["/w"], "close", "", ""), vec![("/ct", "/w")]);
+        assert_eq!(
+            picked(&c, &["/w"], "close", "button", ""),
+            vec![("/ct", "/w")]
+        );
+        // find lists the window's own last.
+        assert_eq!(
+            find(&c, &["/w"], "close", "", 10).unwrap(),
+            vec!["/ct", "/x"]
+        );
+        // Only they match: found.
+        assert_eq!(
+            picked(&c, &["/w"], "maximize", "", ""),
+            vec![("/max", "/w")]
+        );
+        // Two buttons named so side by side outside a title bar (KWin's
+        // decoration as an app draws it): the same.
+        c.get_mut("/tb").unwrap().role = "panel".into();
+        c.get_mut("/max").unwrap().name = "Restore".into();
+        assert_eq!(picked(&c, &["/w"], "close", "", ""), vec![("/ct", "/w")]);
+        // One alone is an ordinary button.
+        c.get_mut("/min").unwrap().name = "Yeni".into();
+        c.get_mut("/max").unwrap().name = "Aç".into();
+        assert_eq!(picked(&c, &["/w"], "close", "", ""), vec![("/x", "/w")]);
+    }
+
+    #[test]
+    fn find_lists_a_browsers_page_before_its_chrome() {
+        let c = browser_with_window_buttons();
+        assert_eq!(
+            find(&c, &["/w"], "kapat", "", 10).unwrap(),
+            vec!["/close", "/x1", "/x2", "/wclose"]
+        );
+        // A plain app's matches stay in document order.
+        let mut c = browser();
+        c.get_mut("/tabs").unwrap().role = "panel".into();
+        assert_eq!(
+            find(&c, &["/w"], "kapat", "", 10).unwrap(),
+            vec!["/x1", "/x2", "/close"]
+        );
     }
 
     #[test]

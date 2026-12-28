@@ -566,14 +566,22 @@ impl Held {
 /// Modifiers click, mouse and scroll take.
 const MODIFIERS: [&str; 4] = ["ctrl", "shift", "alt", "meta"];
 
-/// One name per key, so "control" held and "ctrl" asked are the same key.
+/// One name per key, so "control" held and "ctrl" asked are the same key:
+/// lower case, without '_' and '-' in a longer name ("Page_Up").
 fn canon_key(name: &str) -> String {
     let n = name.trim().to_lowercase();
+    let n = match n.chars().count() > 1 {
+        true => n.replace(['_', '-'], ""),
+        false => n,
+    };
     match n.as_str() {
         "control" => "ctrl".into(),
         "super" | "win" => "meta".into(),
         "return" => "enter".into(),
         "escape" => "esc".into(),
+        "pgup" | "prior" => "pageup".into(),
+        "pgdn" | "pgdown" | "pagedn" | "next" => "pagedown".into(),
+        "contextmenu" | "apps" => "menu".into(),
         _ => n,
     }
 }
@@ -1009,7 +1017,7 @@ struct ShotMap {
 impl ShotMap {
     /// From the image size in pixels and the screen area it shows.
     fn new((iw, ih): (u32, u32), (x, y, w, h): (f64, f64, f64, f64)) -> Option<Self> {
-        (iw > 0 && ih > 0 && w > 0.0 && h > 0.0).then(|| ShotMap {
+        (iw > 0 && ih > 0 && w > 0.0 && h > 0.0).then_some(ShotMap {
             x,
             y,
             sx: w / iw as f64,
@@ -1043,7 +1051,7 @@ fn region_frac(
 ) -> Option<shot::Frac> {
     let (x0, y0) = (x.max(ax), y.max(ay));
     let (x1, y1) = ((x + w).min(ax + aw), (y + h).min(ay + ah));
-    (aw > 0.0 && ah > 0.0 && x1 > x0 && y1 > y0).then(|| shot::Frac {
+    (aw > 0.0 && ah > 0.0 && x1 > x0 && y1 > y0).then_some(shot::Frac {
         x: (x0 - ax) / aw,
         y: (y0 - ay) / ah,
         w: (x1 - x0) / aw,
@@ -1742,6 +1750,46 @@ fn check_dialog_path(path: &std::path::Path, action: &str) -> R<()> {
 
 /// Roles that take typed text without the editable state.
 const TEXT_SINKS: [&str; 2] = ["terminal", "console"];
+
+/// Roles that take no typed text unless the platform marks them editable:
+/// type_text refuses them before sending anything. Not lists, tables,
+/// trees and their items (typing selects an entry, fills a spreadsheet's
+/// cell), panels and fillers (an app's own widget), documents and windows
+/// (an app whose focus the platform does not tell).
+const NOT_TEXT_ROLES: [&str; 23] = [
+    "push button",
+    "button",
+    "toggle button",
+    "check box",
+    "radio button",
+    "link",
+    "hyperlink",
+    "menu item",
+    "check menu item",
+    "radio menu item",
+    "page tab",
+    "tab item",
+    "section",
+    "paragraph",
+    "heading",
+    "label",
+    "static",
+    "image",
+    "separator",
+    "tool bar",
+    "status bar",
+    "landmark",
+    "article",
+];
+
+/// Whether typed text may go into `info`: marked editable, a terminal
+/// (TEXT_SINKS), or of a role not known to take no text (NOT_TEXT_ROLES).
+fn takes_text<Id>(info: &Info<Id>) -> bool {
+    let role = info.role.as_str();
+    info.states.contains(&"editable")
+        || TEXT_SINKS.contains(&role)
+        || !NOT_TEXT_ROLES.contains(&role)
+}
 
 /// One end of a drag before the element (if any) is measured.
 enum DragEnd<Id> {
@@ -2798,7 +2846,9 @@ impl<B: Backend> Server<B> {
         if !self.is_allowed(&r.app) {
             return Err(self.not_allowed(&r.app));
         }
-        let (role, name) = self.b.identity(&r.id).await;
+        // A name that could not be read is no change of name.
+        let (role, name) = self.b.identity_checked(&r.id).await;
+        let name = name.unwrap_or_else(|| r.name.clone());
         if role != r.role || (r.check_name && name != r.name) {
             let now = if role.is_empty() {
                 "now gone or not answering".to_string()
@@ -6294,7 +6344,7 @@ impl<B: Backend> Server<B> {
             Fit::Filtered(_) | Fit::Wrong => {}
         }
         if before.as_deref() != Some(now.as_str()) {
-            return Err(t.reply(&written_mismatch(&now, text, how)));
+            return Err(t.reply(&written_mismatch(&now, text, how, not_typed.as_deref())));
         }
         let shown = shown_value(&now);
         let what = match (not_typed, keyboard) {
@@ -7186,17 +7236,33 @@ impl<B: Backend> Server<B> {
     async fn type_text(&self, a: &Json) -> R<String> {
         let text = req_s(a, "text")?;
         let app = self.require_input_front().await?;
-        if let Some(f) = self.b.focused().await
-            && render::is_protected_role(&f.info.role)
-            && !self.passwords_allowed(&f.app)
-        {
-            return Err(self.password_refusal("type_text", &f.app.to_lowercase()));
-        }
         // A trailing newline is pressed as Enter: inserted or pasted, it
         // does not submit a single-line field (a browser's address bar, a
         // search box). Newlines inside the text stay text.
         let body = text.trim_end_matches('\n');
         let enters = text.len() - body.len();
+        if let Some(f) = self.b.focused().await {
+            if render::is_protected_role(&f.info.role) && !self.passwords_allowed(&f.app) {
+                return Err(self.password_refusal("type_text", &f.app.to_lowercase()));
+            }
+            // Text for an element that takes none would go nowhere, or
+            // (pasted) stay on the clipboard: a 662-char message went to a
+            // chat app's search results this way. Only when the focus is
+            // the app's in front (not one left from before a switch).
+            if !body.is_empty()
+                && f.app.eq_ignore_ascii_case(&app)
+                && self.is_allowed(&f.app)
+                && !takes_text(&f.info)
+            {
+                let rid = self.add_ref(&f.id, &f.info, &f.app.to_lowercase()).await;
+                return Err(format!(
+                    "the focus is on {}, which takes no text; nothing sent. Focus the text \
+                     field first (click or focus it, or key tab), then type; key sends \
+                     shortcuts",
+                    render::describe_focused(&f.info, rid)
+                ));
+            }
+        }
         let note = match body.is_empty() {
             true => String::new(),
             false => self.b.type_text(body).await?,
@@ -7281,6 +7347,7 @@ impl<B: Backend> Server<B> {
         };
         if typing && !info.states.contains(&"editable") && !TEXT_SINKS.contains(&info.role.as_str())
         {
+            // A role NOT_TEXT_ROLES does not name: it may or may not.
             note.push_str(" (not an editable field: check where the text went)");
         }
         note
@@ -8845,14 +8912,24 @@ enum Written {
     Refused,
 }
 
-/// The reply when a written field holds something else than `text`.
-fn written_mismatch(now: &str, text: &str, how: &str) -> String {
+/// The reply when a written field holds something else than `text`:
+/// `not_typed` why it was not typed instead. The write went out and
+/// changed the field (`delivery::SENT_CHANGED`): no "maybe sent".
+fn written_mismatch(now: &str, text: &str, how: &str, not_typed: Option<&str>) -> String {
+    let why = match text.trim_end_matches('\n').contains('\n') && !now.contains('\n') {
+        true => "it holds no line break: a single-line field takes none",
+        false => "it may limit or reformat input",
+    };
+    let not_typed = match not_typed {
+        Some(n) => format!("; not typed instead: {n}"),
+        None => String::new(),
+    };
     format!(
-        "written, but the field now holds {} ({} chars, {} asked{how}); \
-         it may limit or reformat input",
+        "written, but the field now holds {} ({} chars, {} asked{how}); {why}{not_typed}; {}",
         shown_value(now),
         now.chars().count(),
-        text.chars().count()
+        text.chars().count(),
+        delivery::SENT_CHANGED
     )
 }
 
@@ -9475,6 +9552,9 @@ mod tests {
     /// it (and its combo box shows it).
     #[derive(Default)]
     struct FakeSemantic {
+        /// `set_text` (the accessibility write) leaves the field (`field`)
+        /// holding this of the text, when Some; else it changes nothing.
+        write: std::cell::Cell<Option<FakeMask>>,
         /// `select_item`: None: no Selection interface; Some(true): picks
         /// the entry; Some(false): only marks it selected, as Qt's hidden
         /// combo box list does.
@@ -9648,6 +9728,8 @@ mod tests {
     /// them on.
     #[derive(Default)]
     struct FakeReads {
+        /// Names cannot be read (`identity_checked`): the app is busy.
+        unreadable_name: std::cell::Cell<bool>,
         /// Change events are listened to and the app sends them.
         live: std::cell::Cell<bool>,
         /// The app was heard sending change events (`heard_changes`).
@@ -9832,6 +9914,10 @@ mod tests {
             s.identities.set(s.identities.get() + 1);
             let info = self.info(id, 0).await;
             (info.role, info.name)
+        }
+        async fn identity_checked(&self, id: &u32) -> (String, Option<String>) {
+            let (role, name) = self.identity(id).await;
+            (role, (!self.reads.unreadable_name.get()).then_some(name))
         }
         fn change_mark(&self) -> u64 {
             self.shown.seq.get()
@@ -10165,9 +10251,12 @@ mod tests {
             }
             Ok(field.unwrap_or_default())
         }
-        async fn set_text(&self, _: &u32, _: &str) -> R<bool> {
-            if self.field.borrow().is_some() {
+        async fn set_text(&self, _: &u32, text: &str) -> R<bool> {
+            if let Some(f) = self.field.borrow_mut().as_mut() {
                 self.keys.borrow_mut().push("write".into());
+                if let Some(write) = self.sem.write.get() {
+                    *f = write(text);
+                }
             }
             Ok(true)
         }
@@ -11623,6 +11712,7 @@ mod tests {
             );
             // Another window of the same app is activated too.
             s.keys.borrow_mut().clear();
+            s.focus.borrow_mut().states = vec!["focused", "editable"];
             let r = call_tool(
                 &mut s,
                 3,
@@ -12353,10 +12443,12 @@ mod tests {
     fn typing_reports_focus_and_warns_off_a_text_field() {
         local(async {
             let mut s = session("focusnote");
+            // An app's own widget: maybe it takes text, maybe not.
+            s.focus.borrow_mut().role = "panel".into();
             let r = call_tool(&mut s, 2, "type_text", json!({"text": "hi"})).await;
             let text = r["result"]["content"][0]["text"].as_str().unwrap();
             assert!(
-                text.starts_with("typed 2 chars into fake; focus: [1] push button \"OK\""),
+                text.starts_with("typed 2 chars into fake; focus: [1] panel \"OK\""),
                 "{text}"
             );
             assert!(
@@ -12366,8 +12458,68 @@ mod tests {
             let r = call_tool(&mut s, 3, "key", json!({"combo": "a"})).await;
             let text = r["result"]["content"][0]["text"].as_str().unwrap();
             // The same element again: the same id.
-            assert!(text.contains("; focus: [1] push button \"OK\""), "{text}");
+            assert!(text.contains("; focus: [1] panel \"OK\""), "{text}");
             assert!(!text.contains("not an editable"), "{text}");
+        });
+    }
+
+    #[test]
+    fn typing_into_an_element_that_takes_no_text_is_refused_before_sending() {
+        local(async {
+            let mut s = session("type-no-field");
+            // Ferdium: the focus on a chat's search results, not its box.
+            *s.focus.borrow_mut() = Info {
+                states: vec!["focused"],
+                actions: Vec::new(),
+                ..fake_node("section", "Arama sonuçları.", &[])
+            };
+            *s.field.borrow_mut() = Some(String::new());
+            let args = json!({"text": "Merhaba, yarın görüşelim mi?"});
+            let r = call_tool(&mut s, 2, "type_text", args.clone()).await;
+            assert!(
+                error_text(&r).starts_with(
+                    "the focus is on [1] section \"Arama sonuçları.\", which takes no text; \
+                     nothing sent. Focus the text field first (click or focus it, or key tab), \
+                     then type; key sends shortcuts\n"
+                ),
+                "{r}"
+            );
+            assert_eq!(s.field.borrow().as_deref(), Some(""));
+            assert!(s.keys.borrow().is_empty(), "{:?}", s.keys.borrow());
+            // A newline alone is Enter, which a button or a list takes.
+            let r = call_tool(&mut s, 3, "type_text", json!({"text": "\n"})).await;
+            assert_ne!(r["result"]["isError"], true, "{r}");
+            assert_eq!(*s.keys.borrow(), vec!["down enter", "up enter"]);
+            // Marked editable (a contenteditable section), a terminal, or a
+            // role that may take text (a spreadsheet's cell): typed.
+            for (role, states) in [
+                ("section", vec!["focused", "editable"]),
+                ("terminal", vec!["focused"]),
+                ("table cell", vec!["focused"]),
+                ("frame", vec!["active"]),
+            ] {
+                *s.field.borrow_mut() = Some(String::new());
+                {
+                    let mut f = s.focus.borrow_mut();
+                    f.role = role.into();
+                    f.states = states;
+                }
+                let r = call_tool(&mut s, 4, "type_text", args.clone()).await;
+                assert_ne!(r["result"]["isError"], true, "{role}: {r}");
+                assert_eq!(
+                    s.field.borrow().as_deref(),
+                    Some("Merhaba, yarın görüşelim mi?"),
+                    "{role}"
+                );
+            }
+            // The focus another app holds (one read before the switch to
+            // this one) is no reason to refuse.
+            s.focus.borrow_mut().role = "push button".into();
+            *s.focus_app.borrow_mut() = "other".into();
+            *s.field.borrow_mut() = Some(String::new());
+            let r = call_tool(&mut s, 5, "type_text", json!({"text": "x"})).await;
+            assert_ne!(r["result"]["isError"], true, "{r}");
+            assert_eq!(s.field.borrow().as_deref(), Some("x"));
         });
     }
 
@@ -12586,6 +12738,22 @@ mod tests {
         );
         assert!(modifiers_arg(&json!({"modifiers": [1]})).is_err());
         assert!(modifiers_arg(&json!({"modifiers": ["enter"]})).is_err());
+    }
+
+    #[test]
+    fn key_names_are_one_name_per_key() {
+        assert_eq!(chord_keys("ctrl+Page_Down"), vec!["ctrl", "pagedown"]);
+        for name in ["page_up", "Page-Up", "PgUp", "prior", "pageup"] {
+            assert_eq!(canon_key(name), "pageup", "{name}");
+        }
+        for name in ["page_down", "pgdn", "pgdown", "next"] {
+            assert_eq!(canon_key(name), "pagedown", "{name}");
+        }
+        assert_eq!(canon_key("-"), "-");
+        // The context-menu key opens a menu, by any of its names.
+        for combo in ["menu", "Menu", "apps", "context_menu"] {
+            assert!(opens_surface("key", &json!({"combo": combo})), "{combo}");
+        }
     }
 
     #[test]
@@ -13904,6 +14072,7 @@ mod tests {
     fn a_trailing_newline_is_pressed_as_enter() {
         local(async {
             let mut s = session("type-enter");
+            s.focus.borrow_mut().role = "entry".into();
             let r = call_tool(&mut s, 2, "type_text", json!({"text": "abc\n"})).await;
             assert!(
                 reply_text(&r).contains("typed 3 chars into fake, then pressed Enter"),
@@ -14402,6 +14571,30 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_could_not_be_read_does_not_make_an_id_stale() {
+        local(async {
+            let mut s = session("stale-unread");
+            let id = focus_id(&mut s, 2).await;
+            // The app is busy: its name read times out, which used to read
+            // as "" and so as renamed.
+            s.reads.unreadable_name.set(true);
+            let r = call_tool(&mut s, 3, "act", json!({"id": id})).await;
+            assert_ne!(r["result"]["isError"], true, "{r}");
+            assert!(reply_text(&r).starts_with("Press -> ok"), "{r}");
+            // The role still tells another element.
+            s.focus.borrow_mut().role = "check box".into();
+            let r = call_tool(&mut s, 4, "act", json!({"id": id})).await;
+            assert!(reply_text(&r).contains(": stale id"), "{r}");
+            // Read again, a name read as empty is a change.
+            s.focus.borrow_mut().role = "push button".into();
+            s.reads.unreadable_name.set(false);
+            s.focus.borrow_mut().name = String::new();
+            let r = call_tool(&mut s, 5, "act", json!({"id": id})).await;
+            assert!(reply_text(&r).contains(": stale id"), "{r}");
+        });
+    }
+
+    #[test]
     fn a_renamed_or_changed_element_is_stale_and_not_acted_on() {
         local(async {
             let mut s = session("stale");
@@ -14697,6 +14890,44 @@ mod tests {
                     .contains("written, but the field now holds \"05551234\" (8 chars, 11 asked"),
                 "{r}"
             );
+        });
+    }
+
+    #[test]
+    fn set_text_says_why_text_with_a_line_break_was_cut_and_that_it_was_sent() {
+        local(async {
+            let mut s = session("multiline");
+            *s.field.borrow_mut() = Some(String::new());
+            // A single-line field keeps the first line of what is written.
+            s.sem
+                .write
+                .set(Some(|t| t.split('\n').next().unwrap_or("").to_string()));
+            let id = focus_id(&mut s, 2).await;
+            s.keys.borrow_mut().clear();
+            let r = call_tool(
+                &mut s,
+                3,
+                "set_text",
+                json!({"id": id, "text": "Merhaba,\nyarın görüşelim."}),
+            )
+            .await;
+            assert_eq!(r["result"]["isError"], true, "{r}");
+            let text = reply_text(&r);
+            assert!(
+                text.starts_with(
+                    "Error executing tool set_text: written, but the field now holds \
+                     \"Merhaba,\" (8 chars, 25 asked); it holds no line break: a single-line \
+                     field takes none; not typed instead: text with a line break is never \
+                     typed (Enter could submit it); sent: the field changed, look before \
+                     retrying\n"
+                ),
+                "{r}"
+            );
+            assert!(!text.contains("maybe sent"), "{r}");
+            // Not typed: nothing but the write went out.
+            let keys = s.keys.borrow();
+            assert!(!keys.iter().any(|k| k.starts_with("down")), "{keys:?}");
+            assert_eq!(keys.iter().filter(|k| *k == "write").count(), 1);
         });
     }
 
@@ -18017,6 +18248,43 @@ mod tests {
                 "{r}"
             );
             assert_eq!(s.keys.borrow().last().unwrap(), "action 0 on 53");
+        });
+    }
+
+    #[test]
+    fn firefoxs_own_close_button_is_not_picked_over_the_pages() {
+        local(async {
+            let mut s = session("own-close");
+            // Firefox's title bar buttons beside its tabs, and the page's
+            // icon button "close Kapat": only partly the query.
+            fake_frame(&s, true, &[50, 51]);
+            {
+                let mut n = s.nodes.borrow_mut();
+                n.insert(50, fake_node("tool bar", "", &[54, 55, 56, 57]));
+                n.insert(54, fake_node("page tab list", "", &[]));
+                n.insert(55, fake_node("push button", "Simge durumuna küçült", &[]));
+                n.insert(56, fake_node("push button", "Ekranı kapla", &[]));
+                n.insert(57, fake_node("push button", "Kapat", &[]));
+                n.insert(51, fake_node("document web", "Sohbet", &[53]));
+                n.insert(53, fake_node("push button", "close Kapat", &[]));
+            }
+            let q = json!({"app": "fake", "query": "Kapat"});
+            let r = call_tool(&mut s, 2, "act", q).await;
+            assert_ne!(r["result"]["isError"], true, "{r}");
+            assert!(
+                reply_text(&r).starts_with(
+                    "[1] push button \"close Kapat\" (picked over 1 browser-chrome match):"
+                ),
+                "{r}"
+            );
+            assert_eq!(s.keys.borrow().last().unwrap(), "action 0 on 53");
+            // find lists the page's first.
+            let q = json!({"app": "fake", "query": "Kapat"});
+            let r = call_tool(&mut s, 3, "find", q).await;
+            let text = reply_text(&r);
+            let page = text.find("close Kapat").unwrap_or_else(|| panic!("{text}"));
+            let own = text.find("\"Kapat\"").unwrap_or_else(|| panic!("{text}"));
+            assert!(page < own, "{text}");
         });
     }
 

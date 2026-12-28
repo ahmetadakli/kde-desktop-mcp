@@ -290,10 +290,14 @@ impl A11y {
     }
 
     pub async fn name(&self, o: &Obj) -> String {
-        match self.prop(o, ACC, "Name").await {
-            Ok(v) => String::try_from(v).unwrap_or_default(),
-            Err(_) => String::new(),
-        }
+        self.name_read(o).await.unwrap_or_default()
+    }
+
+    /// The name, or the error reading it: "" is a name read as empty.
+    async fn name_read(&self, o: &Obj) -> R<String> {
+        self.prop(o, ACC, "Name")
+            .await
+            .map(|v| String::try_from(v).unwrap_or_default())
     }
 
     /// Toolkit's id for the element (Qt: the object names of the widget
@@ -912,6 +916,20 @@ impl A11y {
     /// Role and name, requested together.
     pub async fn identity(&self, o: &Obj) -> (String, String) {
         tokio::join!(self.role(o), self.name(o))
+    }
+
+    /// `identity` for checking an id: a name that could not be read (a
+    /// busy app's call timing out) is read once more, then None rather
+    /// than "", which would look like a renamed element.
+    pub async fn identity_checked(&self, o: &Obj) -> (String, Option<String>) {
+        let (role, name) = tokio::join!(self.role(o), self.name_read(o));
+        let name = match name {
+            Ok(n) => Some(n),
+            // Gone: the role says so.
+            Err(_) if role.is_empty() => None,
+            Err(_) => self.name_read(o).await.ok(),
+        };
+        (role, name)
     }
 
     /// All attributes of one node, requested together.

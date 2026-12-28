@@ -181,6 +181,23 @@ pub async fn own(text: &[u8], secret: bool) -> R<()> {
     offer(text, &TEXT_MIMES, secret, None).await
 }
 
+/// `own` without waiting for the compositor, for a paste dropped half-way
+/// (its call cancelled): sent on the connection already made, if it still
+/// works. False when nothing was sent.
+pub fn own_now(text: &[u8], secret: bool) -> bool {
+    let Ok(slot) = CONN.try_lock() else {
+        return false;
+    };
+    let Some(c) = slot.as_ref().filter(|c| each!(&***c, c => c.alive())) else {
+        return false;
+    };
+    let mut mimes: Vec<String> = TEXT_MIMES.iter().map(|m| m.to_string()).collect();
+    if secret {
+        mimes.push(HINT_MIME.into());
+    }
+    each!(&**c, c => c.set(text.into(), mimes, None)).is_ok()
+}
+
 /// Types the clipboard offers now; empty when nothing is selected.
 pub async fn mime_types() -> R<Vec<String>> {
     let c = conn().await?;
