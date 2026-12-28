@@ -28,8 +28,8 @@ mod update;
 mod windows;
 // The Windows backend's pure helpers, so their tests also run on Linux.
 #[cfg(all(test, not(windows)))]
-#[path = "windows/logic.rs"]
-#[allow(dead_code)]
+#[path = "windows/logic/mod.rs"]
+#[allow(dead_code, unused_imports)]
 mod windows_logic;
 
 use server::protocol::serve;
